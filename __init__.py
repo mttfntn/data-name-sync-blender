@@ -1,0 +1,234 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Data Name Sync
+# Renames each object's data-block (mesh, curve, surface, text, armature,
+# camera, light, ...) after the object that uses it, with an optional
+# prefix and suffix. Standalone version of the MFTK Meshes Renamer.
+
+import bpy
+from bpy.props import BoolProperty, EnumProperty, PointerProperty, StringProperty
+
+
+# Object types that own a renameable data-block, in panel order.
+# (identifier, label, icon). Empties are left out: they have no data,
+# or an Image when shown as an image empty, which must not be renamed.
+_DATA_TYPES = (
+    ('MESH', "Mesh", 'OUTLINER_OB_MESH'),
+    ('CURVE', "Curve", 'OUTLINER_OB_CURVE'),
+    ('SURFACE', "Surface (NURBS)", 'OUTLINER_OB_SURFACE'),
+    ('META', "Metaball", 'OUTLINER_OB_META'),
+    ('FONT', "Text", 'OUTLINER_OB_FONT'),
+    ('CURVES', "Hair Curves", 'OUTLINER_OB_CURVES'),
+    ('POINTCLOUD', "Point Cloud", 'OUTLINER_OB_POINTCLOUD'),
+    ('VOLUME', "Volume", 'OUTLINER_OB_VOLUME'),
+    ('GREASEPENCIL', "Grease Pencil", 'OUTLINER_OB_GREASEPENCIL'),
+    ('GPENCIL', "Grease Pencil", 'OUTLINER_OB_GREASEPENCIL'),  # Blender 4.2
+    ('ARMATURE', "Armature", 'OUTLINER_OB_ARMATURE'),
+    ('LATTICE', "Lattice", 'OUTLINER_OB_LATTICE'),
+    ('LIGHT', "Light", 'OUTLINER_OB_LIGHT'),
+    ('LIGHT_PROBE', "Light Probe", 'OUTLINER_OB_LIGHTPROBE'),
+    ('CAMERA', "Camera", 'OUTLINER_OB_CAMERA'),
+    ('SPEAKER', "Speaker", 'OUTLINER_OB_SPEAKER'),
+)
+
+# Keep only the types this Blender version has.
+_AVAILABLE = {i.identifier for i in bpy.types.Object.bl_rna.properties['type'].enum_items}
+DATA_TYPES = tuple(t for t in _DATA_TYPES if t[0] in _AVAILABLE)
+DATA_TYPE_IDS = {t[0] for t in DATA_TYPES}
+
+
+def build_data_name(object_name, prefix, prefix_underscore, suffix, suffix_underscore):
+    name = object_name
+    if prefix:
+        name = f"{prefix}{'_' if prefix_underscore else ''}{name}"
+    if suffix:
+        name = f"{name}{'_' if suffix_underscore else ''}{suffix}"
+    return name
+
+
+def target_objects(context, scope):
+    if scope == 'ACTIVE':
+        obj = context.view_layer.objects.active
+        return [obj] if obj else []
+    if scope == 'SELECTED':
+        return list(context.selected_objects)
+    return list(context.scene.objects)
+
+
+def rename_data(objects, settings):
+    """Rename the data-blocks of the given objects.
+
+    Returns (renamed, skipped_shared, skipped_linked).
+    """
+    types = set(settings.types)
+    renamed = 0
+    skipped_shared = 0
+    skipped_linked = 0
+    done = set()
+
+    # Sorted so data shared by several objects is always named after
+    # the alphabetically first one, whatever the scene order.
+    for obj in sorted(objects, key=lambda o: o.name):
+        if obj.type not in types or obj.data is None:
+            continue
+        data = obj.data
+        if data.library is not None:
+            skipped_linked += 1
+            continue
+        key = data.as_pointer()
+        if key in done:
+            # Data shared by several objects (linked duplicates).
+            skipped_shared += 1
+            continue
+        done.add(key)
+
+        new_name = build_data_name(
+            obj.name,
+            settings.prefix,
+            settings.prefix_underscore,
+            settings.suffix,
+            settings.suffix_underscore,
+        )
+        if data.name != new_name:
+            data.name = new_name
+        renamed += 1
+
+    return renamed, skipped_shared, skipped_linked
+
+
+class DATANAMESYNC_PG_settings(bpy.types.PropertyGroup):
+    prefix: StringProperty(
+        name="Prefix",
+        description="Text added before the object name",
+        default="",
+    )
+    prefix_underscore: BoolProperty(
+        name="Prefix Underscore",
+        description="Add an underscore between the prefix and the object name",
+        default=False,
+    )
+    suffix: StringProperty(
+        name="Suffix",
+        description="Text added after the object name",
+        default="",
+    )
+    suffix_underscore: BoolProperty(
+        name="Suffix Underscore",
+        description="Add an underscore between the object name and the suffix",
+        default=False,
+    )
+    scope: EnumProperty(
+        name="Apply To",
+        description="Which objects get their data renamed",
+        items=(
+            ('ALL', "All", "Every object in the current scene"),
+            ('SELECTED', "Selected", "Selected objects"),
+            ('ACTIVE', "Active", "The active object only"),
+        ),
+        default='ALL',
+    )
+    types: EnumProperty(
+        name="Types",
+        description="Object types whose data gets renamed",
+        items=[(i, label, label, icon, 1 << n) for n, (i, label, icon) in enumerate(DATA_TYPES)],
+        options={'ENUM_FLAG'},
+        default=DATA_TYPE_IDS,
+    )
+
+
+class DATANAMESYNC_OT_rename(bpy.types.Operator):
+    bl_idname = "object.data_name_sync"
+    bl_label = "Sync Data Names"
+    bl_description = "Rename object data (meshes, curves, armatures, ...) after the objects that use it"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        scene = context.scene
+        if scene is None or not any(o.type in DATA_TYPE_IDS for o in scene.objects):
+            cls.poll_message_set("No objects with data in the scene")
+            return False
+        return True
+
+    def execute(self, context):
+        settings = context.scene.data_name_sync
+        if not settings.types:
+            self.report({'WARNING'}, "No object types enabled")
+            return {'CANCELLED'}
+
+        objects = target_objects(context, settings.scope)
+        renamed, shared, linked = rename_data(objects, settings)
+
+        if renamed == 0 and shared == 0 and linked == 0:
+            self.report({'WARNING'}, "No matching objects to rename")
+            return {'CANCELLED'}
+
+        message = f"Renamed {renamed} data-block{'s' if renamed != 1 else ''}"
+        if shared:
+            message += f", {shared} shared user{'s' if shared != 1 else ''} skipped"
+        if linked:
+            message += f", {linked} linked skipped"
+        self.report({'INFO'}, message)
+        return {'FINISHED'}
+
+
+class DATANAMESYNC_PT_panel(bpy.types.Panel):
+    bl_label = "Data Name Sync"
+    bl_idname = "DATANAMESYNC_PT_panel"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Data Name Sync"
+
+    def draw(self, context):
+        layout = self.layout
+        settings = context.scene.data_name_sync
+
+        col = layout.column(align=True)
+        col.prop(settings, "prefix")
+        col.prop(settings, "prefix_underscore")
+
+        col = layout.column(align=True)
+        col.prop(settings, "suffix")
+        col.prop(settings, "suffix_underscore")
+
+        layout.label(text="Apply To")
+        row = layout.row(align=True)
+        row.prop(settings, "scope", expand=True)
+
+        layout.label(text="Types")
+        grid = layout.grid_flow(row_major=True, columns=5, even_columns=True, align=True)
+        for identifier, _label, icon in DATA_TYPES:
+            grid.prop_enum(settings, "types", identifier, text="", icon=icon)
+
+        row = layout.row()
+        row.scale_y = 1.4
+        row.operator(DATANAMESYNC_OT_rename.bl_idname, icon='SORTALPHA')
+
+
+def menu_func(self, context):
+    self.layout.operator(DATANAMESYNC_OT_rename.bl_idname, icon='SORTALPHA')
+
+
+classes = (
+    DATANAMESYNC_PG_settings,
+    DATANAMESYNC_OT_rename,
+    DATANAMESYNC_PT_panel,
+)
+
+
+def register():
+    for cls in classes:
+        bpy.utils.register_class(cls)
+    bpy.types.Scene.data_name_sync = PointerProperty(type=DATANAMESYNC_PG_settings)
+    bpy.types.VIEW3D_MT_object.append(menu_func)
+
+
+def unregister():
+    bpy.types.VIEW3D_MT_object.remove(menu_func)
+    del bpy.types.Scene.data_name_sync
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)
+
+
+if __name__ == "__main__":
+    register()
