@@ -155,6 +155,24 @@ def test_swapped_names_in_one_run():
     assert (a.data.name, b.data.name) == ("A", "B"), (a.data.name, b.data.name)
 
 
+def test_rotated_names_in_one_run():
+    # Three objects whose data names are rotated: A->"C", B->"A", C->"B".
+    clean_scene()
+    objs = [add("A", bpy.data.meshes.new("C")), add("B", bpy.data.meshes.new("A")),
+            add("C", bpy.data.meshes.new("B"))]
+    run()
+    assert [o.data.name for o in objs] == ["A", "B", "C"], [o.data.name for o in objs]
+
+
+def test_same_name_different_types():
+    # A mesh and a curve may share a name; neither should get ".001".
+    clean_scene()
+    m = add("Thing", bpy.data.meshes.new("x"))
+    c = add("Other", bpy.data.curves.new("Thing", 'CURVE'))
+    run()
+    assert (m.data.name, c.data.name) == ("Thing", "Other"), (m.data.name, c.data.name)
+
+
 def test_name_taken_by_unrelated_data():
     # A data-block outside the run keeps its name; ours gets Blender's suffix.
     clean_scene()

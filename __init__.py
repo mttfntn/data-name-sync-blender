@@ -1,18 +1,29 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-#
-# Data Name Sync
-# Renames each object's data-block (mesh, curve, surface, text, armature,
-# camera, light, ...) after the object that uses it, with an optional
-# prefix and suffix. Standalone version of the MFTK Meshes Renamer.
+"""
+Data Name Sync: renames each object's data-block (mesh, curve, surface, text,
+armature, camera, light, ...) after the object that uses it, with an optional
+prefix and suffix. Standalone version of the Meshes Renamer from MFTK,
+extended from meshes to every object type that has data.
+
+How the pieces fit together:
+- DATA_TYPES lists the object types whose data can be renamed (all but Empty).
+- The settings live on the scene (Scene.data_name_sync), so each .blend keeps
+  its own prefix, suffix, scope and type filter.
+- The operator OBJECT_OT_data_name_sync picks the objects (target_objects),
+  then rename_data() computes each new name (build_data_name) and applies it.
+- A panel in the 3D Viewport sidebar (tab "Data Name Sync") shows the settings
+  and the button; the operator is also in the 3D Viewport's Object menu.
+"""
 
 import bpy
 from bpy.props import BoolProperty, EnumProperty, PointerProperty, StringProperty
 
 
-# Object types that own a renameable data-block, in panel order.
-# (identifier, label, icon). Empties are left out: they have no data,
-# or an Image when shown as an image empty, which must not be renamed.
-_DATA_TYPES = (
+# Object types that own a renameable data-block, in panel order:
+# (identifier, label, icon). Empties are left out: they have no data, or an
+# Image when shown as an image empty, and that image must not be renamed.
+# This is every Object.type of Blender 5.3 except 'EMPTY' (checked by the tests).
+DATA_TYPES = (
     ('MESH', "Mesh", 'OUTLINER_OB_MESH'),
     ('CURVE', "Curve", 'OUTLINER_OB_CURVE'),
     ('SURFACE', "Surface (NURBS)", 'OUTLINER_OB_SURFACE'),
@@ -22,7 +33,6 @@ _DATA_TYPES = (
     ('POINTCLOUD', "Point Cloud", 'OUTLINER_OB_POINTCLOUD'),
     ('VOLUME', "Volume", 'OUTLINER_OB_VOLUME'),
     ('GREASEPENCIL', "Grease Pencil", 'OUTLINER_OB_GREASEPENCIL'),
-    ('GPENCIL', "Grease Pencil", 'OUTLINER_OB_GREASEPENCIL'),  # Blender 4.2
     ('ARMATURE', "Armature", 'OUTLINER_OB_ARMATURE'),
     ('LATTICE', "Lattice", 'OUTLINER_OB_LATTICE'),
     ('LIGHT', "Light", 'OUTLINER_OB_LIGHT'),
@@ -30,14 +40,14 @@ _DATA_TYPES = (
     ('CAMERA', "Camera", 'OUTLINER_OB_CAMERA'),
     ('SPEAKER', "Speaker", 'OUTLINER_OB_SPEAKER'),
 )
-
-# Keep only the types this Blender version has.
-_AVAILABLE = {i.identifier for i in bpy.types.Object.bl_rna.properties['type'].enum_items}
-DATA_TYPES = tuple(t for t in _DATA_TYPES if t[0] in _AVAILABLE)
 DATA_TYPE_IDS = {t[0] for t in DATA_TYPES}
 
 
 def build_data_name(object_name, prefix, prefix_underscore, suffix, suffix_underscore):
+    """Return the data name for an object: [prefix[_]]object_name[[_]suffix].
+
+    An underscore option only has an effect when its prefix or suffix is set.
+    """
     name = object_name
     if prefix:
         name = f"{prefix}{'_' if prefix_underscore else ''}{name}"
@@ -47,6 +57,11 @@ def build_data_name(object_name, prefix, prefix_underscore, suffix, suffix_under
 
 
 def target_objects(context, scope):
+    """Return the objects to process for a scope: 'ALL', 'SELECTED' or 'ACTIVE'.
+
+    'ALL' means every object in the current scene. Objects of any type are
+    returned; rename_data() filters them by type.
+    """
     if scope == 'ACTIVE':
         obj = context.view_layer.objects.active
         return [obj] if obj else []
@@ -56,15 +71,25 @@ def target_objects(context, scope):
 
 
 def rename_data(objects, settings):
-    """Rename the data-blocks of the given objects.
+    """Rename the data-blocks of the given objects after the objects.
 
-    Returns (renamed, skipped_shared, skipped_linked).
+    Only objects whose type is enabled in settings.types are used. Data linked
+    from a library file can't be renamed and is skipped. Data shared by several
+    objects is named after the alphabetically first of them; the others count
+    as skipped. Returns (renamed, skipped_shared, skipped_linked).
+
+    Renaming happens in two passes: data-blocks holding a name that another
+    rename in this run wants first get a temporary name, then everything gets
+    its final name. Otherwise, when two objects' data names are swapped, the
+    first rename would collide with a name the second is about to give up, and
+    Blender would add ".001".
     """
     types = set(settings.types)
     renamed = 0
     skipped_shared = 0
     skipped_linked = 0
     done = set()
+    changes = []
 
     # Sorted so data shared by several objects is always named after
     # the alphabetically first one, whatever the scene order.
@@ -90,12 +115,25 @@ def rename_data(objects, settings):
             settings.suffix_underscore,
         )
         if data.name != new_name:
-            data.name = new_name
+            changes.append((data, new_name))
         renamed += 1
+
+    # Pass 1: data-blocks that hold a name another rename in this run wants get
+    # a temporary name, so that name is free in pass 2. Names are unique per
+    # data type (a mesh and a curve can share one), hence the type in the key.
+    wanted = {(type(data), new_name) for data, new_name in changes}
+    for i, (data, _new_name) in enumerate(changes):
+        if (type(data), data.name) in wanted:
+            data.name = "data_name_sync_tmp_%d" % i
+    # Pass 2: final names. A name still held by a data-block outside this run
+    # stays with it, and Blender gives ours a ".001" suffix.
+    for data, new_name in changes:
+        data.name = new_name
 
     return renamed, skipped_shared, skipped_linked
 
 
+# Settings stored on each scene (Scene.data_name_sync).
 class DATANAMESYNC_PG_settings(bpy.types.PropertyGroup):
     prefix: StringProperty(
         name="Prefix",
@@ -136,6 +174,8 @@ class DATANAMESYNC_PG_settings(bpy.types.PropertyGroup):
     )
 
 
+# Operator object.data_name_sync: runs rename_data() with the scene's settings
+# and reports what it did. No docstring: Blender would show it as the tooltip.
 class DATANAMESYNC_OT_rename(bpy.types.Operator):
     bl_idname = "object.data_name_sync"
     bl_label = "Sync Data Names"
@@ -172,6 +212,8 @@ class DATANAMESYNC_OT_rename(bpy.types.Operator):
         return {'FINISHED'}
 
 
+# Sidebar panel (3D Viewport › N › Data Name Sync): prefix and suffix, scope
+# buttons, one icon toggle per object type, and the run button.
 class DATANAMESYNC_PT_panel(bpy.types.Panel):
     bl_label = "Data Name Sync"
     bl_idname = "DATANAMESYNC_PT_panel"
@@ -206,6 +248,7 @@ class DATANAMESYNC_PT_panel(bpy.types.Panel):
 
 
 def menu_func(self, context):
+    """Add the operator to the 3D Viewport's Object menu."""
     self.layout.operator(DATANAMESYNC_OT_rename.bl_idname, icon='SORTALPHA')
 
 
@@ -217,6 +260,7 @@ classes = (
 
 
 def register():
+    """Register the classes, the scene settings and the Object menu entry."""
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Scene.data_name_sync = PointerProperty(type=DATANAMESYNC_PG_settings)
@@ -224,11 +268,8 @@ def register():
 
 
 def unregister():
+    """Undo register(), in reverse order."""
     bpy.types.VIEW3D_MT_object.remove(menu_func)
     del bpy.types.Scene.data_name_sync
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
-
-
-if __name__ == "__main__":
-    register()
